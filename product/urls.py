@@ -1,4 +1,5 @@
 from product import views
+from product import ai_views        # AI 三个视图（2026-11-30 从 views.py 拆出）
 from django.urls import path,include
 from rest_framework.routers import DefaultRouter
 # JWT   TokenObtainPairView:获取 Token的视图     TokenRefreshView:刷新 Token的视图
@@ -84,10 +85,8 @@ urlpatterns = [
     # ===== 若依管理端模板兼容接口（2026-10-11 新增）=====
     path('system/dict/data/type/<str:dict_type>',views.SysDictDataView.as_view()),
     path('system/user/',views.SysUserInfoView.as_view()),
-    path('snack/product/aiDescription', views.AiDescriptionView.as_view()),
-    path('snack/product/aiSearch', views.AiSearchView.as_view()),
-    path('snack/product/aiSearchStream', views.AiSearchStreamView.as_view()),
-
-
+    path('snack/product/aiDescription', ai_views.AiDescriptionView.as_view()),
+    path('snack/product/aiSearch', ai_views.AiSearchView.as_view()),
+    path('snack/product/aiSearchStream', ai_views.AiSearchStreamView.as_view()),
 ]
 
