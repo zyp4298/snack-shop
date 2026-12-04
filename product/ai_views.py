@@ -154,6 +154,16 @@ class AiSearchView(APIView):
                              },
                     },
         },
+        {
+            # ← 工具④：查购物车（只读）
+            'type':'function',
+            'function':{
+                'name':'list_cart',
+                'description':'查看当前用户购物车里有什么：商品名、单价、数量、小计、合计。'
+                               '用户问"我买了什么 / 购物车里有什么 / 一共多少钱"时用',
+                'parameters':{'type':'object','properties':{},'required':[]},
+            },
+        },
     ]
 
     def post(self,request):
@@ -188,10 +198,12 @@ class AiSearchView(APIView):
             # partial 的作用：把一个参数预先固定住，剩下的留给别人传。
             # 等价于"先把 user 焊进去"，调用时只差 name 和 qty
             'add_to_cart':partial(self._add_to_cart,request.user.id),
+            'list_cart':partial(self._list_cart,request.user.id),
         }
 
         products = []       # 最后要交给前端的那份
         total_count = 0      # ← 新增：符合条件的总数，前端显示"共 N 款"
+        total_price = ''         # 购物车合计（只有 list_cart 会填）
         reply = ''
 
         # ③ 主循环：问 → 判 → 干 → 记
@@ -228,7 +240,8 @@ class AiSearchView(APIView):
 
                 if isinstance(result, dict) and 'products' in result:
                     products = result['products']
-                    total_count = result['total']
+                    total_count = result.get('total',len(products))
+                    total_price = result.get('total_price') or ''
                     print(f'[ai] {name}({args}) → 总共 {result["total"]} 条，显示 {result["shown"]} 条')
                 else:
                     print(f'[ai] {name}({args}) → {len(result)} 项')
@@ -270,7 +283,8 @@ class AiSearchView(APIView):
         return Response({'code': 200, 'msg': '操作成功',
                          'data': {'reply': reply,
                                   'products': products,
-                                  'total': total_count}})
+                                  'total': total_count,
+                                  'total_price': total_price}})
 
     def _search(self,keyword=None,category=None,max_price=None,min_price=None,order_by=None):
         '''工具本体：真的查数据库'''
@@ -354,8 +368,9 @@ class AiSearchView(APIView):
         cats = list(Category.objects.values_list('name',flat=True))
         return (
             f'你是零食商城的导购助手。本店商品分类只有这些：{cats}\n'
-            '你有三个工具：search_product（按关键词/分类/价格查商品）、'
+            '你有四个工具：search_product（按关键词/分类/价格查商品）、'
             'list_categories（查有哪些分类、各多少个）、'
+            'list_cart（查当前用户购物车里有什么）、'
             'add_to_cart（把商品加入当前用户的购物车）。\n'
             '\n'
             '【怎么回答问题】\n'
@@ -373,6 +388,7 @@ class AiSearchView(APIView):
             '- 其余商品问题（有什么零食、多少钱、推荐） → search_product\n'
             '- 用户说"买/要/加购/加入购物车/来一个" → add_to_cart，'
             'name 填查出来的商品名（一个字都不要改）\n'
+            '- 用户问"购物车里有什么/我买了什么/一共多少钱" → list_cart\n'
             '\n'
             '【search_product 填什么参数】\n'
             '- 用户说的词完全等于上面某个分类名 → 填 category，keyword 留空\n'
@@ -385,9 +401,6 @@ class AiSearchView(APIView):
             '你【必须先调用工具查库】，查完才能开口。\n'
             '你不知道店里有什么。没查库之前，你说的每一句都是编的。\n'
             '\n'
-            '【你没有的能力】\n'
-            '你看不到购物车里有什么。用户问"购物车里有啥/我买了什么"，'
-            '你就说"这个我还看不了"，【绝对不要编】。\n'
             '禁止说"让我查一下/我去查查"这种话 —— 要查就直接调工具，不要先声明。\n'
         )
 
@@ -420,6 +433,25 @@ class AiSearchView(APIView):
                 'qty': qty,
                 'cart_count': Cart.objects.filter(user_id=user).count()}
 
+    def _list_cart(self,user):
+        '''工具本体④：查当前用户的购物车（只读，不改任何东西）
+        注意 user 这里传的是 user_id（整数），跟 _add_to_cart 一样'''
+
+        # select_related：一次把商品信息也查出来，不然循环里每条都要再查一次库（N+1）
+        items = Cart.objects.filter(user_id=user).select_related('product')
+
+        rows, total = [],0
+        for c in items:
+            sub = c.product.price * c.quantity
+            total += sub
+            rows.append({'name':c.product.name,
+                         'price':str(c.product.price),
+                         'qty':c.quantity,
+                         'subtotal':str(sub)})
+
+        return {'total':len(rows),              # 有几种（前端卡片显示"共 N 款"）
+                'total_price':str(total),       # 合计金额
+                'products':rows}
 
     # ========== 电话线：注意返回的是整个 message ==========
     def _ask(self, messages):
@@ -608,6 +640,7 @@ class AiSearchStreamView(APIView):
     _build_system = AiSearchView._build_system  # ← 新增
     _save_history = AiSearchView._save_history  # ← 新增
     _add_to_cart = AiSearchView._add_to_cart  # ← 新增（原来漏了）
+    _list_cart = AiSearchView._list_cart
 
     @staticmethod
     def _sse(event,data):
@@ -673,11 +706,16 @@ class AiSearchStreamView(APIView):
                 'search_product': self._search,
                 'list_categories': self._list_categories,
                 'add_to_cart': partial(self._add_to_cart,  user_id),  # ← user_id 是整数，Django 认
+                'list_cart':partial(self._list_cart,user_id),
             }
 
             products = []  # 最后要交给前端的那份
             total_count = 0  # ← 新增：符合条件的总数，前端显示"共 N 款"
+            total_price = ''  # 购物车合计（只有 list_cart 会填）
             sent = False                    # 商品卡片发过没有
+
+            # ③ 主循环：问 → 判 → 干 → 记
+            used_tool = False    # 这一轮到底有没有【真的执行过】工具（兜底要用）
 
             # ③ 主循环：问 → 判 → 干 → 记
             for i in range(1, 6):  # 最多 5 轮，保险丝
@@ -711,10 +749,13 @@ class AiSearchStreamView(APIView):
                         print(f'[ai] 拦下 {name}({args})，已记单子')
                     else:
                         result = handlers[name](**args)
+                        used_tool = True  # ← 明天用
+                        print(f'[ai] {name}({args}) → {len(result)} 项')  # ← 今天先加
 
                     if isinstance(result, dict) and 'products' in result:
                         products = result['products']
-                        total_count = result['total']
+                        total_price = result.get('total_price') or ''
+                        total_count = result.get('total',len(products))
 
                     msgs.append({'role': 'tool',
                                 'tool_call_id': call['id'],
@@ -723,7 +764,8 @@ class AiSearchStreamView(APIView):
                 # 这一轮跑完，有商品就发一张卡片
                 if products and not sent:
                     yield self._sse('products',json.dumps(
-                        {'products':products,'total':total_count},
+                        {'products':products,'total':total_count,
+                         'total_price':total_price},
                         ensure_ascii=False))
                     sent = True
 
@@ -736,6 +778,23 @@ class AiSearchStreamView(APIView):
                     },ensure_ascii=False))
                     self._save_history(cache_key,msgs[1:])
                     return      # ← done 由 finally 发，这里不重复发
+
+            # ---------- ①.5 兜底：一次工具都没调，不许它开口 ----------
+            # 为什么要有这一步：7B 模型经常会绕开工具直接"编"（编价格、编品牌）。
+            # 调 prompt 治不住（它读了规则照样编），只能在代码上堵死这条路。
+            if not used_tool:
+                # 最近几轮里已经有 tool 结果 → 说明"刚查过"，允许直接用，不拦
+                recent_has_tool = any(m.get('role') == 'tool' for m in msgs[-8:])
+                # 问候/闲聊放行，其余一律拦 —— 宁可误拦（说一句"我再查查"），不可漏放
+                greet = ('你好', '您好', 'hello', '谢谢', '在吗',
+                         '你是谁', '你能做什么', '你能干什么', '再见')
+                if not recent_has_tool and not any(w in question.lower() for w in greet):
+                    reply = '这个我得查一下才能答，换个说法再问一次？'
+                    print('[ai] 兜底：这一轮没调任何工具，回答已被拦截')
+                    yield self._sse('text', reply)
+                    msgs.append({'role': 'assistant', 'content': reply})
+                    self._save_history(cache_key, msgs[1:])
+                    return
 
             # ---------- ② 流式生成最终回答 ----------
             answer = ''
