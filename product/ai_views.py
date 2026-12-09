@@ -64,7 +64,7 @@ class AiDescriptionView(APIView):
         try:
             resp = requests.post(
                 'https://api.siliconflow.cn/v1/chat/completions',
-                headers = {'Authorization':f'Bearer {settings.SILICONFLOW_API_KEY}'},
+                headers = {'Authorization':f'Bearer {settings.LLM_API_KEY}'},
                 json = {
                     'model':'Qwen/Qwen2.5-7B-Instruct',
                     'messages':[{'role':'user','content':prompt}],
@@ -94,10 +94,13 @@ class AiSearchView(APIView):
     '''
     permission_classes = [IsAuthenticated]      # 导购是给用户的，不是管理员
 
-    API = 'https://api.siliconflow.cn/v1/chat/completions'
-    MODEL = 'Qwen/Qwen2.5-7B-Instruct'
+    # API = 'https://api.siliconflow.cn/v1/chat/completions'
+    # MODEL = 'Qwen/Qwen2.5-7B-Instruct'
 
-    WRITE_TOOLS = {'add_to_cart'}       # 白名单
+    API = 'https://api.deepseek.com/v1/chat/completions'
+    MODEL = 'deepseek-chat'
+
+    WRITE_TOOLS = {'add_to_cart','remove_from_cart','update_quantity'}       # 白名单
 
     # ========== 工具说明书（给模型看的"菜单"）==========
     # 注意：这里声明的参数，必须和下面的 _search 完全一致
@@ -164,6 +167,39 @@ class AiSearchView(APIView):
                 'parameters':{'type':'object','properties':{},'required':[]},
             },
         },
+        {  # ← 工具⑤：从购物车移除（写）
+            'type': 'function',
+            'function': {
+                'name': 'remove_from_cart',
+                'description': '把某个商品从当前用户的购物车整条移除。'
+                               '只在用户明确说"删掉/去掉/不要了/移除"时调用',
+                'parameters': {'type': 'object',
+                               'properties': {
+                                   'name': {'type': 'string',
+                                            'description': '商品名，必须是 list_cart 里出现过的名字'},
+                               },
+                               'required': ['name'],
+                               },
+            },
+        },
+        {  # ← 工具⑥：改数量（写）
+            'type': 'function',
+            'function': {
+                'name': 'update_quantity',
+                'description': '把购物车里某个商品的数量【直接设为】N 件（不是加 N 件）。'
+                               '用户说"改成3个/数量改成2/只要1个"时用；'
+                               '说"再加一个"要用 add_to_cart',
+                'parameters': {'type': 'object',
+                               'properties': {
+                                   'name': {'type': 'string',
+                                            'description': '商品名，必须是 list_cart 里出现过的名字'},
+                               },
+                               'qty': {'type': 'integer',
+                                       'description': '目标数量，最少 1'},
+                               'required': ['name','qty'],
+                               },
+            },
+        },
     ]
 
     def post(self,request):
@@ -199,6 +235,8 @@ class AiSearchView(APIView):
             # 等价于"先把 user 焊进去"，调用时只差 name 和 qty
             'add_to_cart':partial(self._add_to_cart,request.user.id),
             'list_cart':partial(self._list_cart,request.user.id),
+            'remove_from_cart':partial(self._remove_from_cart,request.user.id),
+            'update_quantity': partial(self._update_quantity, request.user.id),
         }
 
         products = []       # 最后要交给前端的那份
@@ -290,6 +328,13 @@ class AiSearchView(APIView):
         '''工具本体：真的查数据库'''
         qs = Product.objects.select_related('category')
 
+        # 泛词不该缩窄结果（2026-12-09 实测）：
+        #   换 DeepSeek 后它会把"有什么零食"翻成 keyword='零食'，
+        #   结果只出 2 款（库里 108 款）—— 用户以为店里就这么点东西
+        #   泛问 = 没有具体品类，等价于"不筛关键词"
+        if keyword and keyword.strip() in ('零食', '东西', '吃的', '商品', '小吃', '产品', '食物'):
+            keyword = None
+
         if keyword:      # 模型传了 keyword 才进这个分支
             qs = qs.filter(Q(name__icontains=keyword)
                            | Q(description__icontains=keyword)
@@ -340,7 +385,12 @@ class AiSearchView(APIView):
         # 理由② 必须告诉模型"总共多少 / 我只给你看了几条"，否则它以为这些就是全部
         items = [{'name': p.name, 'price': str(p.price), 'desc': p.description}
                      for p in qs[:5]]
-        return {'total': qs.count(), 'shown': len(items), 'products': items}       # 只返回前 5 条结果。为什么？防止模型一次拿到几百条商品，token 爆炸。
+        return {'total': qs.count(), 'shown': len(items), 'products': items,      # 只返回前 5 条结果。为什么？防止模型一次拿到几百条商品，token 爆炸。
+                # ⚠️ 这一行是给模型的"就近提醒"，不是给前端的数据：
+                #    system 里的规则在上下文最前面，离生成位置远，7B 经常读了不照做
+                #    （12/08：查完商品就自己编"我帮您加到购物车里了"）
+                #    放在 tool 返回里 = 紧贴它要开口的位置，权重更高
+                '_note': '以上仅为查询结果。你【没有】加购/删除/修改任何东西。'}
     '''
     完整 SQL 长什么样,假设模型填了 {"keyword":"薯片","max_price":15,"category":"膨化"}：
     
@@ -368,10 +418,12 @@ class AiSearchView(APIView):
         cats = list(Category.objects.values_list('name',flat=True))
         return (
             f'你是零食商城的导购助手。本店商品分类只有这些：{cats}\n'
-            '你有四个工具：search_product（按关键词/分类/价格查商品）、'
+            '你有六个工具：search_product（按关键词/分类/价格查商品）、'
             'list_categories（查有哪些分类、各多少个）、'
             'list_cart（查当前用户购物车里有什么）、'
-            'add_to_cart（把商品加入当前用户的购物车）。\n'
+            'add_to_cart（把商品加入当前用户的购物车）。'
+            'remove_from_cart（把商品从购物车移除）。'
+            'update_quantity（修改商品的数量）。'
             '\n'
             '【怎么回答问题】\n'
             '前端会把商品渲染成卡片，名字和价格都在卡片上。\n'
@@ -389,6 +441,8 @@ class AiSearchView(APIView):
             '- 用户说"买/要/加购/加入购物车/来一个" → add_to_cart，'
             'name 填查出来的商品名（一个字都不要改）\n'
             '- 用户问"购物车里有什么/我买了什么/一共多少钱" → list_cart\n'
+            '- 用户说"删掉/去掉/不要了/移除" → remove_from_cart，name 填购物车里的商品名\n'
+            '- 用户说"改成N个/数量改成/只要N个" → update_quantity，qty 填目标数量\n'
             '\n'
             '【search_product 填什么参数】\n'
             '- 用户说的词完全等于上面某个分类名 → 填 category，keyword 留空\n'
@@ -402,6 +456,14 @@ class AiSearchView(APIView):
             '你不知道店里有什么。没查库之前，你说的每一句都是编的。\n'
             '\n'
             '禁止说"让我查一下/我去查查"这种话 —— 要查就直接调工具，不要先声明。\n'
+            '\n'
+            '【最后一条，也是绝对红线：不许报告你做过的写操作】\n'
+            '加购 / 删除 / 改数量，这三件事【都要用户点"确认"才会真的执行】。\n'
+            '你没执行，就没有这些动作。\n'
+            '所以你的回答里【绝对不能出现】这些词：\n'
+            '已加入 / 已经加 / 已帮您加 / 已为您加 / 已删除 / 已移除 / 已改为 / 已修改\n'
+            '你只能说："找到了"、"要帮你加吗？"、"已经提交，等你确认"。\n'
+            '（12/08 实测：它查完商品就自己编了"我帮您加到购物车里了"，用户信了、去结算发现是空的）\n'
         )
 
     def _save_history(self,cache_key,turns):
@@ -427,11 +489,53 @@ class AiSearchView(APIView):
         else:
             Cart.objects.create(user_id=user,product=product,quantity=qty)
 
+        n = Cart.objects.filter(user_id=user).count()
         # ③ 回执：让它能说清"加了几件、车里现在几件"
         return {'ok': True,
                 'name': product.name,
                 'qty': qty,
-                'cart_count': Cart.objects.filter(user_id=user).count()}
+                'cart_count': n,
+                'reply': f'好的，已加入「{product.name}」×{qty}，购物车现有 {n} 种商品。'}
+
+    def _remove_from_cart(self,user,name):
+        '''工具本体⑤：把某个商品从购物车整条移除（写操作）
+        注意：是"整条删"，不是"减一件"——减数量是另一个工具'''
+        item = Cart.objects.filter(user_id=user,product__name__icontains=name).select_related('product').first()
+        if not item:
+            return {'ok':False,'msg': f'购物车里没有「{name}」'}
+
+        pname = item.product.name
+        item.delete()
+        n = Cart.objects.filter(user_id=user).count()
+        return {'ok': True,
+                'removed': pname,
+                'cart_count': n,
+                'reply': f'好的，已从购物车移除「{pname}」，还剩 {n} 种商品。'}
+
+    def _update_quantity(self, user, name, qty):
+        '''工具本体⑥：把购物车里某个商品的数量【设为】qty（不是加 qty）'''
+        item = Cart.objects.filter(user_id=user, product__name__icontains=name).select_related('product').first()
+        if not item:
+            return {'ok': False, 'msg': f'购物车里没有「{name}」'}
+
+        if qty <= 0:
+            return {'ok': False, 'msg': f'数量最少 1 件。要删「{name}」的话，说"删掉{name}"。'}
+
+        item.quantity = qty  # 赋值是一个动作
+        item.save()  # 落库是另一个动作  ← 两件事，两行
+
+        pname = item.product.name
+        sub = item.product.price * item.quantity
+        n = Cart.objects.filter(user_id=user).count()
+        return {'ok': True,
+                'name': pname,
+                'qty': item.quantity,
+                'subtotal': str(sub),
+                'cart_count': n,
+                'reply': f'好的，「{pname}」已改为 {item.quantity} 件，小计 {sub} 元，购物车现有 {n} 种商品。'}
+
+    # add_to_cart      → 在原有基础上【加】 N     （累加）
+    # update_quantity  → 直接【设为】 N           （覆盖）
 
     def _list_cart(self,user):
         '''工具本体④：查当前用户的购物车（只读，不改任何东西）
@@ -451,6 +555,7 @@ class AiSearchView(APIView):
 
         return {'total':len(rows),              # 有几种（前端卡片显示"共 N 款"）
                 'total_price':str(total),       # 合计金额
+                '_note':'以上仅为购物车查询结果。你【没有】加购/删除/修改任何东西。',
                 'products':rows}
 
     # ========== 电话线：注意返回的是整个 message ==========
@@ -458,7 +563,7 @@ class AiSearchView(APIView):
         try:
             r = requests.post(
                 self.API,
-                headers={'Authorization': f'Bearer {settings.SILICONFLOW_API_KEY}'},
+                headers={'Authorization': f'Bearer {settings.LLM_API_KEY}'},
                 json={'model': self.MODEL,
                       'messages': messages,
                       'max_tokens': 400,
@@ -476,7 +581,7 @@ class AiSearchView(APIView):
         # 带 s 的两个：messages、max_tokens  ← 每次照抄，别凭手感
         r = requests.post(
             self.API,
-            headers={'Authorization':f'Bearer {settings.SILICONFLOW_API_KEY}'},
+            headers={'Authorization':f'Bearer {settings.LLM_API_KEY}'},
             json={'model':self.MODEL,
                   'messages':messages,
                   'max_tokens':400,
@@ -641,6 +746,8 @@ class AiSearchStreamView(APIView):
     _save_history = AiSearchView._save_history  # ← 新增
     _add_to_cart = AiSearchView._add_to_cart  # ← 新增（原来漏了）
     _list_cart = AiSearchView._list_cart
+    _remove_from_cart = AiSearchView._remove_from_cart
+    _update_quantity = AiSearchView._update_quantity
 
     @staticmethod
     def _sse(event,data):
@@ -649,13 +756,33 @@ class AiSearchStreamView(APIView):
         return f'event:{event}\n{body}\n\n'
 
     def post(self,request):
+        '''流式接口的"前台接待" —— 它自己几乎不干活，只做三件事：收参数、校验、把生成器交出去
+
+        【一次请求的分工】
+          ① post()              ：接收 POST → 校验 → 立刻返回一个"还在流"的响应（几毫秒就返回）
+          ② _gen()              ：真正的活全在这里（查库 / 拦写操作 / 调模型），它是一个生成器
+          ③ StreamingHttpResponse：把生成器包成 HTTP 响应，吐一块浏览器就收一块
+
+        【为什么要拆成两个方法】
+          Django 的视图必须尽快返回，不能一直挂着等模型写完。
+          所以 post() 只负责"把管子接上"，内容由 _gen() 一点一点往里灌 ——
+          跟 11/08 学的 yield 传送带是一个意思：做一件交一件。
+
+        【为什么校验必须在开流之前】
+          一旦 return 了 StreamingHttpResponse，HTTP 响应头就发出去了。
+          这时候再说"问题为空"，已经改不回 400 了，只能往里塞一条 error 事件。
+          ⇒ 能在开流前拦的，一律在开流前拦。
+        '''
         question = (request.data.get('question') or '').strip()
         if not question:
             return Response({'code':400,'msg':'问题不能为空'})
 
         sid = str(request.data.get('session_id') or 'default').strip()[:32] or 'default'
 
-        # ⚠️ 校验放在流开始【之前】—— 一旦开始流，就没法再改状态码了
+        # content_type='text/event-stream' 是 SSE 的身份证：
+        # 告诉浏览器"别攒着，来一点给我一点"。
+        # ⚠️ 只有它还不够：Nginx 默认会把上游攒完再转发，那边要 proxy_buffering off
+        #    （11/23 踩过：本地能流、上线不流，就是它）
         return StreamingHttpResponse(
             self._gen(request.user.id,sid,question),
             content_type='text/event-stream; charset=utf-8',
@@ -666,29 +793,69 @@ class AiSearchStreamView(APIView):
             cache_key = f'ai_history:{user_id}:{sid}'
             pending_key = f'ai_pending:{user_id}:{sid}'
 
-            # ★ 先看有没有待确认的单子 —— 有就直接处理，不惊动模型
+            # ==========================================================
+            # 【第一步】先看 Redis 里有没有"待确认的单子"
+            # ----------------------------------------------------------
+            # 什么是"单子"：
+            #   上一轮用户说"帮我加一个辣条"，模型想调 add_to_cart，
+            #   但写操作被拦下了 —— 代码把 {工具名, 参数, call_id} 存进 Redis，
+            #   5 分钟过期。key = ai_pending:{user_id}:{sid}
+            #
+            # 为什么这段放在最前面：
+            #   用户说"确认"这两个字，根本不需要模型理解，代码就能决定怎么处理。
+            #   放最前面 = 不联网、不花钱、98 毫秒结束
+            #   （对比第一次请求 922ms，差的那 800ms 就是"调了模型"）
+            # ==========================================================
             p = cache.get(pending_key)
             if p:
+                # 历史里存的是不含 system 的部分；system 每次都要重新生成（分类会变）
                 history = cache.get(cache_key) or []
                 pname = p['args'].get('name','')
 
-                # 先判取消（因为"不可以"里含"可以"，顺序反了会误判）
+                # ----------------------------------------------------
+                # 三种可能：① 取消  ② 确认  ③ 都不是（用户换话题了）
+                #
+                # ⚠️ 为什么【必须先判取消】：
+                #   中文的否定词会被后面的词盖住 ——"不可以"里含"可以"，
+                #   "不用加了"里含"加"。如果先判确认，这些都会被当成同意。
+                #   ⇒ 否定词先判，这是所有关键词匹配的铁律。
+                # ----------------------------------------------------
                 if any(k in question for k in ('算了', '不用', '取消', '不要', '别')):
-                    cache.delete(pending_key)
+                    cache.delete(pending_key)          # 单子作废，不留后患
                     reply = f'好的，没有加「{pname}」'
                 elif any(k in question for k in ('确认', '好的', '可以', '加吧', '是的')):
-                    r = self._add_to_cart(user_id,**p['args'])
-                    cache.delete((pending_key))
-                    reply = f'好的，已加入「{r.get("name", pname)}」。购物车现有 {r.get("cart_count", 0)} 件。'
+                    # 确认 → 按【单子上记的工具名】查表，找到对应函数再执行
+                    # ⚠️ 这里千万不能写死 self._add_to_cart：
+                    #   12/04 之前就是写死的，加了删除工具之后，
+                    #   用户点"确认删除"会被执行成"加购" —— 只有一个写工具时看不出问题
+                    writer = {
+                        'add_to_cart':     self._add_to_cart,
+                        'remove_from_cart':self._remove_from_cart,
+                        'update_quantity': self._update_quantity,
+                    }.get(p['name'])
+                    cache.delete(pending_key)          # 不管成没成，单子都要作废
+                    if not writer:
+                        reply = '这个操作我暂时做不了'
+                    else:
+                        r = writer(user_id,**p['args'])
+                        # 回执话术由工具自己给（它知道自己干了什么：加了还是删了）
+                        reply = r.get('reply') or (
+                            '好的，已处理。' if r.get('ok')
+                            else f'没做成：{r.get("msg") or r.get("error") or "原因不明"}')
                 else:
-                    reply = None         # 说的不是确认也不是取消 → 当普通提问，往下走
+                    # 第三种：既不是确认也不是取消 —— 比如"那还有什么别的"
+                    # 这张单子【先留着不删】，后面用户还能回来确认
+                    reply = None        # reply 为 None ⇒ 不 return，继续往下走正常流程
 
+                # reply 有值 = 这件事已经处理完了，不用再问模型
+                # ⚠️ return 必须在 if reply 里面：
+                #   写在外面的话，用户换话题时会被这个分支直接截断，得不到回答
                 if reply:
                     history.append({'role': 'user', 'content': question})
                     history.append({'role': 'assistant', 'content': reply})
                     self._save_history(cache_key, history)
                     yield self._sse('text', reply)
-                    return  # ★ 不调模型，done 由 finally 发
+                    return      # ★ 全程没调模型，done 由 finally 补发
 
             # ① 把"我库里有什么分类"告诉它 —— 不告诉，它就瞎猜
             # ①.5 取这个用户的历史（存在 Redis 里，key 带 user.id ⇒ 天然隔离）
@@ -707,6 +874,8 @@ class AiSearchStreamView(APIView):
                 'list_categories': self._list_categories,
                 'add_to_cart': partial(self._add_to_cart,  user_id),  # ← user_id 是整数，Django 认
                 'list_cart':partial(self._list_cart,user_id),
+                'remove_from_cart':partial(self._remove_from_cart,user_id),
+                'update_quantity': partial(self._update_quantity, user_id),
             }
 
             products = []  # 最后要交给前端的那份
@@ -771,27 +940,237 @@ class AiSearchStreamView(APIView):
 
                 p = cache.get(pending_key)
                 if p:
+                    ACT = {'add_to_cart': '加', 'remove_from_cart': '删', 'update_quantity': '改'}
+                    act = ACT.get(p['name'], '处理')
                     yield self._sse('pending',json.dumps({
                         'action':p['name'],
                         'args':p['args'],
-                        'hint':f'要帮你加「{p["args"].get("name", "")}」吗？',
+                        'hint':f'要帮你{act}「{p["args"].get("name", "")}」吗？',
                     },ensure_ascii=False))
                     self._save_history(cache_key,msgs[1:])
                     return      # ← done 由 finally 发，这里不重复发
 
-            # ---------- ①.5 兜底：一次工具都没调，不许它开口 ----------
-            # 为什么要有这一步：7B 模型经常会绕开工具直接"编"（编价格、编品牌）。
-            # 调 prompt 治不住（它读了规则照样编），只能在代码上堵死这条路。
+            # ==========================================================
+            # 【兜底】这一轮一次工具都没调 ⇒ 不许它开口
+            # ----------------------------------------------------------
+            # 为什么需要这一步：
+            #   7B 模型经常绕开工具直接"编" —— 编价格（"牛奶巧克力10元"，真实28.90）、
+            #   编品牌（德芙、费列罗，店里根本没有）。
+            #   调 prompt 治不住：system 里写着"没查库之前你说的每一句都是编的"，
+            #   它读了照样编。⇒ 只能在代码上把这条路堵死。
+            #
+            # used_tool 是什么：
+            #   主循环里【真的执行了】工具才置 True。
+            #   被拦下的写操作（进 PENDING 那一支）不算 —— 它没真执行。
+            # ==========================================================
             if not used_tool:
-                # 最近几轮里已经有 tool 结果 → 说明"刚查过"，允许直接用，不拦
+                # ① 最近 8 条消息里有没有 tool 结果？有 = "刚查过"
+                #    这一条是给【追问】准备的：刚查完巧克力，接着问"多少钱"不该被拦
                 recent_has_tool = any(m.get('role') == 'tool' for m in msgs[-8:])
-                # 问候/闲聊放行，其余一律拦 —— 宁可误拦（说一句"我再查查"），不可漏放
+
+                # ② 这句话是不是"要动手"的请求（加 / 删）
+                #    ⚠️ 写意图【不能】被 recent_has_tool 放行：
+                #      "看到过" ≠ "做过"。历史里有白巧克力，不代表加过。
+                #      （12/04 就栽在这：上一句查过，这一句说"帮我加"，它直接答"已经加了"）
+                write_words = ('加', '买', '来一个', '来两个', '删', '去掉', '移除', '不要了')
+                is_write = any(w in question for w in write_words)
+
+                # ③ 打招呼/寒暄 —— 本来就不该查库，让它自己说
                 greet = ('你好', '您好', 'hello', '谢谢', '在吗',
                          '你是谁', '你能做什么', '你能干什么', '再见')
-                if not recent_has_tool and not any(w in question.lower() for w in greet):
-                    reply = '这个我得查一下才能答，换个说法再问一次？'
-                    print('[ai] 兜底：这一轮没调任何工具，回答已被拦截')
+
+                if is_write:
+                    # ==================================================
+                    # 【代码替它建单】—— 12/07「代码替它查」的镜像
+                    # --------------------------------------------------
+                    # 12/09 实测：换成 DeepSeek 后，"帮我加一个白巧克力"
+                    # 它仍然只查商品、不调 add_to_cart，然后反问"要帮你加吗"。
+                    # ⇒ 大模型的幻觉少了，但"懒得动手"没少。
+                    # 所以这里不再只是拦，而是代码替它把单子建好：
+                    # 用户点"确认"照样能加上，流程不断。
+                    # ==================================================
+                    # 想动手却没调工具 → 直接承认没做成，绝不撒谎
+                    is_remove = any(w in question for w in ('删', '去掉', '移除', '不要了'))
+                    action = 'remove_from_cart' if is_remove else 'add_to_cart'
+
+                    # ① 先解析数量（"加两个"→2）—— 必须在剥词之前，剥词会把数字剥掉
+                    qty = 1
+                    num_buf = ''
+                    for ch in question:
+                        if ch.isdigit():
+                            num_buf += ch
+                        elif num_buf:
+                            break
+                    if num_buf:
+                        qty = int(num_buf)
+                    else:
+                        for cn,n in (('两', 2), ('二', 2), ('三', 3),
+                                      ('四', 4), ('五', 5)):
+                            if cn in question:
+                                qty = n
+                                break
+
+                    # ② 剥掉指令词，剩下的当商品名
+                    WRITE_STRIP = ('帮我', '给我', '麻烦', '请', '把',
+                                    '加入购物车', '加到购物车', '放进购物车', '加购',
+                                    '来一个', '来两个', '买一个', '买两个',
+                                    '加一个', '加两个', '再来',
+                                    '加', '买', '删掉', '删除', '去掉', '移除', '不要', '了',
+                                    '个', '件', '盒', '包', '袋', '瓶',
+                                    '一', '两', '二', '三', '四', '五', '六', '七', '八', '九', '十')
+                    name_kw = question
+                    for w in WRITE_STRIP:
+                        name_kw = name_kw.replace(w, '')
+                    name_kw = name_kw.strip()
+
+                    # ③ 查库 —— 必须拿到【一条商品记录】，不是一堆
+                    #    .first() 千万别漏：
+                    #      filter() 返回的是 QuerySet（一堆），
+                    #      后面要用的 prod.name / prod.id 只有【单条记录】才有。
+                    #    漏了会怎样：prod 是 QuerySet，访问 prod.name 直接 AttributeError
+                    #    （12/09 手打时漏过一次；当时恰好走的是"模型自己调工具"那条路，
+                    #      兜底这条路没被触发，所以没炸出来 —— 属于埋着的雷）
+                    prod = Product.objects.filter(name__icontains=name_kw).first()
+
+                    if not name_kw:
+                        reply = '要处理哪个商品？说个名字就行，比如"加一个白巧克力"。'
+                    elif not prod:
+                        reply = f'没找到「{name_kw}」这个商品，换个名字试试？'
+                    else:
+                        # ④ 建单子（格式跟主循环里那一支完全一样，只是 call_id 是假的）
+                        #    args 的【键名】必须等于工具函数的形参名：
+                        #      _add_to_cart(user, name, qty)   → 键名 name / qty
+                        #      _remove_from_cart(user, name)   → 键名只有 name
+                        #    因为确认时会 **p['args'] 展开成关键字参数（契约对齐）
+                        args = {'name':prod.name} if is_remove else {'name':prod.name,'qty':qty}
+
+                        # 单子存 Redis，5 分钟过期：
+                        #   不放内存 —— gunicorn 多进程，下一句"确认"可能落到另一个 worker
+                        #   name 是【工具名】不是商品名：确认时靠它查表分派到哪个函数
+                        #   call_id 给 'manual' —— 这张单子是代码建的，不对应任何 tool_call
+                        cache.set(pending_key,
+                                  {'name':action,'args':args,'call_id':'manual'},300)
+
+                        ACT = {'add_to_cart':'加','remove_from_cart':'删'}
+                        # 发黄框（前端收到 pending 才渲染"确认/算了"两个按钮）
+                        # 发完必须 return —— 不让模型再开口，话术 100% 由代码控制
+                        yield self._sse('pending',json.dumps({
+                            'action':action,
+                            'args':args,
+                            'hint':f'要帮你{ACT.get(action, "处理")}「{prod.name}」吗？',
+                        },ensure_ascii=False))
+                        self._save_history(cache_key,msgs[1:])
+                        print(f'[ai] 兜底建单：{action}({args})')
+                        return
+
+                    # 走到这儿 = 没建成单子（没给名字 / 库里没有）
+                    print('[ai] 兜底写意图未成单 | name_kw=', name_kw)
                     yield self._sse('text', reply)
+                    msgs.append({'role': 'assistant', 'content': reply})
+                    self._save_history(cache_key, msgs[1:])
+                    return
+
+                elif recent_has_tool or any(w in question.lower() for w in greet):
+                    # 刚查过（追问）/ 只是寒暄 → 放行，交给模型正常生成
+                    pass
+
+                else:
+                    # ==================================================
+                    # ④ 【代码替它查】
+                    # --------------------------------------------------
+                    # 原来是：这里直接拦，回一句"这个我得查一下才能答"。
+                    # 12/04 实测发现问题：模型压根没调工具，兜底只是把
+                    # "它想瞎答" 变成了 "它答不了" —— 用户吃的是闭门羹，
+                    # 问题一点没解决。
+                    #
+                    # 换个思路：既然它不查，就别指望它了，代码替它查一次。
+                    #   分层原则：简单问题走规则，复杂问题走模型。
+                    #   "有没有巴旦木"        → 规则能解（剥掉疑问词当关键词）
+                    #   "20元以内不辣能当早餐" → 规则解不了，必须模型
+                    #
+                    # 顺带治好一个老毛病（11/27）：泛问"有什么零食"时模型
+                    # 爱去调 list_categories，答成分类清单。走这条路之后，
+                    # 泛问由代码直接查商品，根本不经过模型路由。
+                    # ==================================================
+                    # 剥掉疑问词/口语词，剩下的就是商品名
+                    # ⚠️ 不要放单独的 "有" —— "有没有" 里含 "有"，会把词剥碎
+                    STRIP_WORDS = ('有没有', '有什么', '有哪些', '还有没有',
+                                   '多少钱', '什么价', '价格', '价钱',
+                                   '有吗', '卖吗', '卖', '哪些', '都有', '你们', '店里',
+                                   '这个', '那个', '一下',
+                                   '吗', '呢', '呀', '吧', '的', '啊', '有',
+                                   '？', '?', '，', ',', '。', '！', '!', ' ')
+
+                    kw = question
+                    for w in STRIP_WORDS:
+                        kw = kw.replace(w, '')
+                    kw = kw.strip()
+
+                    # 剥完啥也不剩，或者剩下的只是"零食"这种泛称 → 泛问
+                    GENERIC = ('', '零食', '东西', '吃的', '商品', '小吃', '产品')
+                    is_generic = kw in GENERIC
+
+                    try:
+                        if is_generic:
+                            r = self._search()                    # 泛问 → 直接给前 5 款
+                        else:
+                            r = self._search(keyword=kw)          # 定向 → 按关键词查
+                    except Exception as e:
+                        r = {'total': 0, 'shown': 0, 'products': []}
+                        print('[ai] 兜底代查失败：', e)
+
+                    label = '零食' if is_generic else kw
+
+                    # ---- 第二层：剥词没剥干净时，拿【已知实体】去比对 ----
+                    # 实测：'有巴旦木卖吗' 剥完是 '有巴旦木卖'，直接查 0 条，
+                    # 但库里明明有「巴旦木」。靠继续堆剥离词表治不了（说法无穷）。
+                    # 换个方向：不猜用户说了什么，而是看句子【提到了什么】——
+                    # 拿库里的商品名 / 分类名去问题里比对，比中就按它查。
+                    # 这等于一个最土但最稳的「实体识别」，108 个名字走一遍是微秒级。
+                    if not r.get('total') and not is_generic:
+                        hit_kind = hit_val = None
+                        for pname in Product.objects.values_list('name', flat=True):
+                            if pname and pname in question:
+                                hit_kind, hit_val = 'keyword', pname
+                                break
+                        if not hit_kind:
+                            for cname in Category.objects.values_list('name', flat=True):
+                                if cname and cname in question:
+                                    hit_kind, hit_val = 'category', cname
+                                    break
+                        if hit_kind:
+                            try:
+                                r = (self._search(category=hit_val) if hit_kind == 'category'
+                                     else self._search(keyword=hit_val))
+                                label = hit_val
+                                print(f'[ai] 兜底实体命中：{hit_kind}={hit_val}')
+                            except Exception as e:
+                                print('[ai] 兜底实体查询失败：', e)
+
+                    if r.get('total'):
+                        # 先发卡片（跟正常工具结果一个格式，前端不用区分来源）
+                        yield self._sse('products', json.dumps(
+                            {'products': r['products'],
+                             'total': r['total'],
+                             'total_price': ''},        # 这个工具没有金额合计
+                            ensure_ascii=False))
+                        reply = f'「{label}」相关的有 {r["total"]} 款，先给你看这几款。'
+                    else:
+                        # 查不到分两种：
+                        #   短词（"榴莲"）→ 像个商品名，只是没货
+                        #   长句（"今天天气怎么样"）→ 根本不是在问商品
+                        # 后者别再假装把它当商品查过了，直接承认边界
+                        if len(label) > 6:
+                            reply = '我只管零食导购，这个我答不了。想找什么零食，说个名字？'
+                        else:
+                            reply = f'没查到「{label}」相关的商品，换个词试试？'
+
+                    print(f'[ai] 兜底代查：{label} → {r.get("total")} 条')
+
+                    yield self._sse('text', reply)
+                    # ⚠️ 历史里只留这句文本，不留商品数据 ——
+                    #    没有 tool_call_id 就没法伪造一条 role:tool，
+                    #    伪造了下次请求会 400（孤儿回复，11/11 学过）
                     msgs.append({'role': 'assistant', 'content': reply})
                     self._save_history(cache_key, msgs[1:])
                     return
