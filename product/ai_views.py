@@ -29,7 +29,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, IsAdminUser
 
-from product.models import Category, Product, Cart
+from product.models import Category, Product, Cart, Order
 
 
 # ===== 2026-10-13：AI 生成商品描述（第一个 LLM 业务接口）=====
@@ -104,7 +104,36 @@ class AiSearchView(APIView):
 
     # ========== 工具说明书（给模型看的"菜单"）==========
     # 注意：这里声明的参数，必须和下面的 _search 完全一致
-    TOOLS = [{
+    '''
+    骨架 ===================================================================================
+        {
+        'type': 'function',
+        'function': {
+            'name': '英文动词_名词',          # 全项目唯一，snake_case
+            'description': '干什么。什么时候用。什么时候别用。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    '参数名': {
+                        'type': 'string',      # string / integer / number / boolean
+                        'description': '什么时候填它，别的时候怎么办',
+                        # 'enum': ['a', 'b'],  # 取值有限时加，锁死选项
+                    },
+                },
+                'required': ['必填的参数'],      # 没有就是 []
+            },
+        },
+    },
+    ===========================================================================================
+    #	问题	            答案
+    1	这个参数由谁提供？	用户/模型提供 → 写进 schema；系统提供（user_id）→ 绝不写
+    2	它必填吗？	    函数签名里有默认值 → 不必填；没默认值 → 必填
+    3	type 选什么？	数量 → integer；金额/价格 → number；名字/分类/枚举 → string
+    4	要不要 enum？	取值有限且必须锁死时加（如 order_by 只允许两个值）
+    5	description     写什么？	“什么时候填”，不是“是什么”
+    '''
+    TOOLS = [
+        {
         'type': 'function',
         'function': {
             'name': 'search_product',
@@ -132,7 +161,8 @@ class AiSearchView(APIView):
                 'required': [],
             },
         },
-    }, {                                    # ← 新增这道
+    },
+        {                                    # ← 新增这道
             'type': 'function',
             'function': {
                 'name': 'list_categories',
@@ -200,6 +230,38 @@ class AiSearchView(APIView):
                                },
             },
         },
+        {  # ← 工具⑦：查我的订单（只读）
+            'type': 'function',
+            'function': {
+                'name': 'list_my_orders',
+                'description': '查看当前用户的订单列表：订单号、状态、金额、下单时间。'
+                               '用户问"我买了什么/我的订单/订单到哪了/最近买的东西"时用',
+                'parameters': {'type': 'object',
+                               'properties': {
+                                   'limit': {'type': 'integer',
+                                             'description': '最多看几单，默认 5'},
+                               },
+                               'required': []},
+            },
+        },
+        {   # ← 工具⑧：查某订单详情（只读）
+            'type':'function',
+            'function':{
+                'name':'order_detail',
+                'description':'查看某个订单的详情：买了什么、金额、状态、收货信息。'
+                               'order_id 必须是 list_my_orders 返回的真实订单号（形如 OR2026...），'
+                               '【绝对不许自己编】。用户说"最近那单/8月31号那单"时，'
+                               '必须先用 list_my_orders 找到号，再调这个',
+                'parameters':{'type':'object',
+                              'properties':{
+                                  'order_id':{'type':'string',
+                                              'description':'订单号，必须是 list_my_orders 结果里的原值，一个字都不能差'},
+                              },
+                              'required':['order_id']},
+
+            },
+
+        },
     ]
 
     def post(self,request):
@@ -237,6 +299,8 @@ class AiSearchView(APIView):
             'list_cart':partial(self._list_cart,request.user.id),
             'remove_from_cart':partial(self._remove_from_cart,request.user.id),
             'update_quantity': partial(self._update_quantity, request.user.id),
+            'list_my_orders': partial(self._list_my_orders, request.user.id),
+            'order_detail':partial(self._order_detail,request.user.id),
         }
 
         products = []       # 最后要交给前端的那份
@@ -418,12 +482,15 @@ class AiSearchView(APIView):
         cats = list(Category.objects.values_list('name',flat=True))
         return (
             f'你是零食商城的导购助手。本店商品分类只有这些：{cats}\n'
-            '你有六个工具：search_product（按关键词/分类/价格查商品）、'
+            '你有八个工具：search_product（按关键词/分类/价格查商品）、'
             'list_categories（查有哪些分类、各多少个）、'
             'list_cart（查当前用户购物车里有什么）、'
             'add_to_cart（把商品加入当前用户的购物车）。'
             'remove_from_cart（把商品从购物车移除）。'
             'update_quantity（修改商品的数量）。'
+            'update_quantity（修改商品的数量）、'
+            'list_my_orders（查当前用户的订单列表）、'
+            'order_detail（查某个订单的详情）。\n'
             '\n'
             '【怎么回答问题】\n'
             '前端会把商品渲染成卡片，名字和价格都在卡片上。\n'
@@ -443,6 +510,11 @@ class AiSearchView(APIView):
             '- 用户问"购物车里有什么/我买了什么/一共多少钱" → list_cart\n'
             '- 用户说"删掉/去掉/不要了/移除" → remove_from_cart，name 填购物车里的商品名\n'
             '- 用户说"改成N个/数量改成/只要N个" → update_quantity，qty 填目标数量\n'
+             '- 用户问"我的订单/我买了什么/订单到哪了/最近买了什么" → list_my_orders\n'
+            '- 用户问"某个订单的详情 / 那单买了什么 / 寄到哪了" → '
+            '先 list_my_orders 拿订单号，再 order_detail\n'
+            '- 【不许编订单号】order_id 只能从 list_my_orders 的结果里原样抄，'
+            '抄错一个字就查不到\n'
             '\n'
             '【search_product 填什么参数】\n'
             '- 用户说的词完全等于上面某个分类名 → 填 category，keyword 留空\n'
@@ -536,6 +608,81 @@ class AiSearchView(APIView):
 
     # add_to_cart      → 在原有基础上【加】 N     （累加）
     # update_quantity  → 直接【设为】 N           （覆盖）
+
+    def _list_my_orders(self,user,limit=5):
+        '''工具本体⑦：查当前用户的订单列表（只读）
+        注意：order_id 是字符串主键（OR2026111210...），不是自增 id'''
+        # 只查这个人的 —— 跟 _list_cart 同一个过滤方式
+        # Order 的 Meta 里 ordering = ['-create_time']，所以 [:limit] 天然是"最近 N 单",不用手动 .order_by()
+        #
+        # 【user_id=user 到底是哪种写法】（2026-12-11 实测确认）
+        #   这里的 user 不是 User 对象，是【整数 id】——
+        #   因为 handlers 里写的是 partial(self._list_my_orders, user_id)
+        #   三种写法在 Django 里【全都等价】，实测都返回同样的条数：
+        #       filter(user_id=user.id)   整数传 id 列    ✅
+        #       filter(user_id=user)      对象传 id 列    ✅ Django 自动取 pk
+        #       filter(user=user.id)      整数传外键字段  ✅ Django 自动当 pk
+        #   安全性三者一样（都是参数化查询，没有注入差别），差别只在可读性：
+        #   user_id=整数 一眼看出"这是 id 列"，最不容易混。
+        #   ⚠️ 真正的安全点在别处：user 来自 request.user（partial 焊死的），
+        #      模型传不进来 ⇒ 越权在数据层就被堵死，不靠上层写 if 判断
+        qs = Order.objects.filter(user_id=user)
+
+        rows = []
+        for o in qs[:limit]:            # 切片触发 SQL（LIMIT 5），此时才真正查数据库
+            rows.append({'order_id': o.order_id,              # 字符串主键，别写成 o.id
+                         'status': o.status,        # 订单状态（待支付/已支付/已发货/已完成/已取消）
+                         'total_amount': str(o.total_amount),    # Decimal → str，避免 JSON 序列化时精度问题
+                         'product_count': o.product_count,  # 商品件数（不是种类数）
+                         'create_time': o.create_time.strftime('%Y-%m-%d %H:%M')})      # datetime → 可读字符串
+
+        # ⚠️ total 必须在切片【之前】算，不能写成 qs[:limit].count()
+        #   Django 的切片会变成 SQL 的 LIMIT，切片之后 count() 只数切片里那几条：
+        #     qs.count()       → 6（全部，这才是"一共几单"）
+        #     qs[:5].count()   → 5（永远等于显示条数，total 这个字段就废了）
+        #   另外：切片之后不能再 filter()，会报
+        #     TypeError: Cannot filter a query once a slice has been taken
+        return {'total': qs.count(),          # 一共几单
+                'shown': len(rows),           # 这次给你看了几单
+                'orders': rows,               # ⚠️ 不叫 products,会被当成购物车卡片渲染 → 前端显示一堆空白行
+                '_note': '以上仅为订单查询结果。你【没有】下单/取消/修改任何订单。'}
+    def _order_detail(self,user,order_id):
+        '''工具本体⑧：查某个订单的详情（只读）
+        ⚠️ 必须【同时】按 user_id + order_id 过滤 ——
+        只按订单号查，等于"知道单号就能看别人订单"（OWASP 里的 IDOR）
+        只写 order_id = 知道单号就能看别人的（IDOR）。
+        '''
+        # 双条件：是"我的"订单，且是"这个号"
+        o = Order.objects.filter(user_id=user,order_id=order_id).first()
+        if not o:
+            # 订单不存在 / 不是你的 —— 两种情况回同一句，不透露"这个单存在但归别人"
+            return {'ok': False, 'msg': '没找到这个订单，订单号可能不对，或者不属于你。'}
+
+        items = []
+        for p in o.products.all():          # related_name='products'，但返回的键名不能叫 products
+            items.append({'name': p.name,
+                          'price': str(p.price),
+                          'qty': p.quantity,
+                          'subtotal': str(p.price * p.quantity)})
+
+        # 手机号脱敏：用户要确认订单，但没必要在聊天里念出完整号码
+        phone = o.phone or ''
+        if len(phone) >= 7:
+            phone = phone[:3] + '****' + phone[-4:]
+
+        return {'order_id':o.order_id,
+                'status':o.status,
+                'total_amount':str(o.total_amount),
+                'product_count':o.product_count,
+                'receiver':o.name,           # ⚠️ Order.name 是【收货人】，不是商品名
+                'phone':phone,
+                'address':o.address,
+                'create_time':o.create_time.strftime('%Y-%m-%d %H:%M'),
+                'items':items,          # ⚠️ 不叫 products（会被当成购物车卡片）
+                '_note':'以上仅为订单查询结果。你【没有】修改/取消任何订单。',}
+
+
+
 
     def _list_cart(self,user):
         '''工具本体④：查当前用户的购物车（只读，不改任何东西）
@@ -748,6 +895,8 @@ class AiSearchStreamView(APIView):
     _list_cart = AiSearchView._list_cart
     _remove_from_cart = AiSearchView._remove_from_cart
     _update_quantity = AiSearchView._update_quantity
+    _list_my_orders = AiSearchView._list_my_orders
+    _order_detail = AiSearchView._order_detail
 
     @staticmethod
     def _sse(event,data):
@@ -876,6 +1025,8 @@ class AiSearchStreamView(APIView):
                 'list_cart':partial(self._list_cart,user_id),
                 'remove_from_cart':partial(self._remove_from_cart,user_id),
                 'update_quantity': partial(self._update_quantity, user_id),
+                'list_my_orders': partial(self._list_my_orders, user_id),
+                'order_detail': partial(self._order_detail, user_id),
             }
 
             products = []  # 最后要交给前端的那份
