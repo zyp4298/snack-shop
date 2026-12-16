@@ -17,6 +17,7 @@
 ⚠️ 改这些零件，两个接口同时生效 —— 这是引用共用的两面性。
 """
 import json
+from datetime import date
 import requests
 from functools import partial
 
@@ -28,6 +29,7 @@ from django.http import StreamingHttpResponse
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, IsAdminUser
+from rest_framework import status
 
 from product.models import Category, Product, Cart, Order
 
@@ -268,6 +270,10 @@ class AiSearchView(APIView):
         question = (request.data.get('question') or '').strip()
         if not question:
             return Response({'code':400,'msg':'问题不能为空'})
+
+        msg = self._check_quota(request.user)
+        if msg:
+            return Response({'code': 429, 'msg': msg}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
         # ① 把"我库里有什么分类"告诉它 —— 不告诉，它就瞎猜
         system = self._build_system()
@@ -544,6 +550,27 @@ class AiSearchView(APIView):
         if len(user_idx) > 6:
             turns = turns[user_idx[-6]:]
         cache.set(cache_key,turns,1800)
+
+    def _check_quota(self,user):
+        ''' 每日次数限制,非管理员每天限制 20次,全服限制 500次,管理员不受限制 '''
+        if user.is_staff:
+            return None
+
+        today = date.today().isoformat()
+
+        today_key = f'ai_quota:{user.id}:{today}'
+        today_used = cache.get(today_key) or 0
+        if today_used >= 20:
+            return '今日对话次数超出上限,明天再试一试吧。'
+
+        global_key = f'ai_quota:global:{today}'
+        global_used = cache.get(global_key) or 0
+        if global_used >= 500:
+            return '今日AI模块已关闭,明天试试吧'
+
+        cache.set(today_key,today_used + 1,86400)
+        cache.set(global_key,global_used + 1,86400)
+        return None
 
     def _add_to_cart(self,user,name,qty=1):
         '''工具本体③：真加购物车
@@ -897,6 +924,7 @@ class AiSearchStreamView(APIView):
     _update_quantity = AiSearchView._update_quantity
     _list_my_orders = AiSearchView._list_my_orders
     _order_detail = AiSearchView._order_detail
+    _check_quota = AiSearchView._check_quota
 
     @staticmethod
     def _sse(event,data):
@@ -925,6 +953,10 @@ class AiSearchStreamView(APIView):
         question = (request.data.get('question') or '').strip()
         if not question:
             return Response({'code':400,'msg':'问题不能为空'})
+
+        msg = self._check_quota(request.user)
+        if msg:
+            return Response({'code': 429, 'msg': msg}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
         sid = str(request.data.get('session_id') or 'default').strip()[:32] or 'default'
 
