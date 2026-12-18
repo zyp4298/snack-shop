@@ -253,20 +253,28 @@ class ProductSearchView(APIView):
 
 
 # 注册接口
+# 注册接口
 class RegisterView(APIView):
     def post(self, request):
         username = request.data.get('username')
         password = request.data.get('password')
+        invite_code = (request.data.get('invite_code') or '').strip()
 
         # 校验：用户名不能为空
         if not username or not password:
             return Response({'error': '用户名和密码不能为空'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # 校验：邀请码（2026-12-17 加）—— 注册是刷 LLM 额度的入口，要挡批量小号
+        # 邀请码放 settings_local.py（不进 Git）；没配 = 谁都不能注册（fail-closed，宁可关不放开）
+        correct = getattr(settings, 'REGISTER_INVITE_CODE', '')
+        if not correct or invite_code != correct:
+            return Response({'error': '邀请码不正确'}, status=status.HTTP_400_BAD_REQUEST)
+
         # 校验：用户名不能重复
         if User.objects.filter(username=username).exists():
             return Response({'error': '用户名已存在'}, status=status.HTTP_400_BAD_REQUEST)
 
-        #创建用户
+        # 创建用户
         user = User.objects.create_user(username=username, password=password)
 
         # 自动发 token（注册即登录）
@@ -277,7 +285,6 @@ class RegisterView(APIView):
             'access': str(refresh.access_token),
             'refresh': str(refresh),
         }, status=status.HTTP_200_OK)
-
 
 # 首页统计接口（合同清单 B 组）
 class HomePageView(APIView):

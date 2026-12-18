@@ -552,24 +552,52 @@ class AiSearchView(APIView):
         cache.set(cache_key,turns,1800)
 
     def _check_quota(self,user):
-        ''' 每日次数限制,非管理员每天限制 20次,全服限制 500次,管理员不受限制 '''
+        '''AI 导购限流：每人每天 20 次 / 全服每天 500 次，管理员（is_staff）不受限。
+        超了返回一句提示（调用方包装成 429），没超返回 None。
+
+        ===== 2026-12-17：为什么把 get→判断→set 换成 add→incr→decr =====
+        【旧写法（有并发缝）】
+            used = cache.get(key) or 0        # 读
+            if used >= 20: return '…'         # 判断
+            cache.set(key, used + 1, 86400)   # 写
+          get / 判断 / set 是 Django 这边的三次调用，中间有空隙：
+            两人同时来 → 都读到 19 → 都判断"没到 20" → 都放行 → 都写 20
+            ⇒ 实际放出去 2 次，计数只涨 1（丢失更新/少计）→ 并发刷能多薅。
+        【新写法（单命令原子）】
+          ① add：key 不存在就写 0 带过期（django-redis 的 incr 要求 key 已存在，否
+             则 ValueError）
+          ② incr：Redis 一条命令把"读→加→写"一口气做完，返回新值
+             Redis 是排队一条一条执行命令的（不是两条同时跑）→ 每人拿到的号唯一：
+               A: INCR → 20（<=20 放行）；B: INCR → 21（>20 拦）
+          ③ 所以判断写 > 20（第 20 次拿 20 放行，第 21 次拿 21 拦）
+          ④ 被拦的这次要 decr 退回：先取号、再看号 —— 像取号机，
+             叫到 21 号发现今天只发 20 个号 → 拒，并把 21 号作废，不算"已用次数"。
+             （不退的话有人一直试，数字会 20→21→22…，就不是"用了几次"了）
+        ⚠️ incr 本身是原子的；"incr + 判断 + decr"整段不是打包原子，
+           但每人拿到的号唯一，所以不会少计（要全包得上 Lua 脚本）。
+        '''
         if user.is_staff:
             return None
 
         today = date.today().isoformat()
-
         today_key = f'ai_quota:{user.id}:{today}'
-        today_used = cache.get(today_key) or 0
-        if today_used >= 20:
+        global_key = f'ai_quota:global:{today}'
+
+        # add：key 不存在就写 0（86400 过期）；已存在不动（incr 要求 key 已存在）
+        cache.add(today_key, 0, 86400)
+        cache.add(global_key, 0, 86400)
+
+        used = cache.incr(today_key)      # 原子 +1，返回新值（取号）
+        if used > 20:                     # 第 21 次开始拦（第 20 次拿 20 放行）
+            cache.decr(today_key)         # 被拒的这次不算：退号
             return '今日对话次数超出上限,明天再试一试吧。'
 
-        global_key = f'ai_quota:global:{today}'
-        global_used = cache.get(global_key) or 0
-        if global_used >= 500:
+        gused = cache.incr(global_key)
+        if gused > 500:
+            cache.decr(global_key)        # 全局被拒：两个号都退，只记完整放行的
+            cache.decr(today_key)
             return '今日AI模块已关闭,明天试试吧'
 
-        cache.set(today_key,today_used + 1,86400)
-        cache.set(global_key,global_used + 1,86400)
         return None
 
     def _add_to_cart(self,user,name,qty=1):
