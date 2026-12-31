@@ -88,5 +88,8 @@ urlpatterns = [
     path('snack/product/aiDescription', ai_views.AiDescriptionView.as_view()),
     path('snack/product/aiSearch', ai_views.AiSearchView.as_view()),
     path('snack/product/aiSearchStream', ai_views.AiSearchStreamView.as_view()),
+    path('system/user/list', views.SysUserListView.as_view()),
+    path('system/user/deptTree', views.SysDeptTreeView.as_view()),
+    path('system/user/<int:user_id>', views.SysUserDetailView.as_view()),
 ]
 

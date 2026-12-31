@@ -417,6 +417,18 @@ class RoutersView(APIView):
                         {'name': 'Banner', 'path': 'banner', 'component': 'snack/banner/index',
                          'meta': {'title': '轮播图', 'icon': 'image'}},
                     ]
+                },
+                {
+                    'name':'System',
+                    'path':'/system',
+                    'hidden': False,
+                    'redirect': 'noRedirect',
+                    'component': 'Layout',
+                    'meta': {'title': '系统管理', 'icon': 'list'},
+                    'children': [
+                        {'name': 'User', 'path': 'user', 'component': 'system/user/index',
+                         'meta': {'title': '用户管理', 'icon': 'user'}},
+                    ]
                 }
             ]
         })
@@ -532,7 +544,15 @@ DICT_DATA = {
         {'dictLabel':'已支付','dictValue':'已支付','listClass':'success','cssClass':''},
         {'dictLabel':'已完成','dictValue':'已完成','listClass':'primary','cssClass':''},
         {'dictLabel':'已取消','dictValue':'已取消','listClass':'info','cssClass':''},
-    ]
+    ],
+    'sys_normal_disable':[
+        {'dictLabel':'正常','dictValue':'0','listClass':'primary','cssClass':''},
+        {'dictLabel':'停用','dictValue':'1','listClass':'danger','cassClass':''},
+    ],
+    'sys_user_sex':[
+        {'dictLabel':'男','dictValue':'0','listClass':'primary','cssClass':''},
+        {'dictLabel':'女','dictValue':'1','listClass':'primary','cssClass':''},
+    ],
 }
 
 class SysDictDataView(APIView):
@@ -580,4 +600,66 @@ class SysUserInfoView(APIView):
             'permissions':['*:*:*'] if user.is_staff else [],
         })
 
+class SysUserListView(APIView):
+    '''管理端「用户管理」列表：GET /system/user/list（若依格式 rows/total）'''
+    permission_classes = [IsAdminUser]
 
+    def get(self,request):
+        qs = User.objects.all().order_by('id')
+
+        # 筛选（页面搜索框有：用户名称 / 状态）
+        user_name = (request.query_params.get('userName') or '').strip()
+        if user_name:
+            qs = qs.filter(username__icontains=user_name)
+        st = request.query_params.get('status')
+        if st in ('0','1'):
+            qs = qs.filter(is_active=(st == '0'))
+
+        total =qs.count()       # ← 切片前数（跟 list_my_orders 同一个坑）
+        page_num = int(request.query_params.get('pageNum') or 1)
+        page_size = int(request.query_params.get('pageSize') or 10)
+        start = (page_num - 1) * page_size
+
+        rows = []
+        for u in qs[start:start + page_size]:
+            rows.append({
+                'userId':u.id,
+                'userName':u.username,
+                'nickName':u.username,
+                'deptId':1,
+                'dept':{'deptName':'零食商城'},
+                'email': u.email or '',
+                'phonenumber': '',
+                'sex': '0',
+                'avatar': '',
+                'status': '0' if u.is_active else '1',      # # is_active=True→'0'正常, False→'1'禁用
+                # if u.is_active:
+                #     status = '0'
+                # else:
+                #     status = '1'
+                'createTime': u.date_joined.strftime('%Y-%m-%d %H:%M:%S'),
+            })
+        return Response({'code': 200, 'msg': '查询成功', 'rows': rows, 'total': total})
+
+class SysUserDetailView(APIView):
+    '''管理端「删除用户」：DELETE /system/user/<userId>'''
+    permission_classes = [IsAdminUser]
+
+    def delete(self,request,user_id):
+        target = User.objects.filter(id=user_id).first()
+        if not target:
+            return Response({'code': 500, 'msg': '用户不存在'})
+        if target.id == request.user.id:
+            return Response({'code': 500, 'msg': '不能删除当前登录的账号'})
+        if target.is_staff or target.is_superuser:
+            return Response({'code': 500, 'msg': '管理员账号不能删除'})
+        target.delete()             # ⚠️ 外键 CASCADE：他名下的购物车/订单/地址一起删
+        return Response({'code': 200, 'msg': '删除成功'})
+
+class SysDeptTreeView(APIView):
+    '''管理端「用户管理」左侧部门树：GET /system/user/deptTree（本店只有一个根）'''
+    permission_classes = [IsAdminUser]
+
+    def get(self,request):
+        return Response({'code': 200, 'msg': '操作成功',
+                         'data': [{'id': 1, 'label': '零食商城', 'children': []}]})

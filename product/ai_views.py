@@ -102,7 +102,7 @@ class AiSearchView(APIView):
     API = 'https://api.deepseek.com/v1/chat/completions'
     MODEL = 'deepseek-chat'
 
-    WRITE_TOOLS = {'add_to_cart','remove_from_cart','update_quantity'}       # 白名单
+    WRITE_TOOLS = {'add_to_cart','remove_from_cart','update_quantity','cancel_order'}       # 白名单
 
     # ========== 工具说明书（给模型看的"菜单"）==========
     # 注意：这里声明的参数，必须和下面的 _search 完全一致
@@ -264,6 +264,22 @@ class AiSearchView(APIView):
             },
 
         },
+        {  # ← 工具⑨：取消订单（写）
+            'type': 'function',
+            'function': {
+                'name': 'cancel_order',
+                'description': '取消某个还没发货的订单（把状态改成「已取消」）。'
+                               '用户说"取消订单/不要这单了/把这单退掉"时用。'
+                               'order_id 必须来自 list_my_orders 的真实订单号，【不许自己编】。'
+                               '只有「待收货」「待支付」能取消；已支付/已完成/已取消的不能取消',
+                'parameters': {'type': 'object',
+                               'properties': {
+                                   'order_id': {'type': 'string',
+                                                'description': '订单号，必须是 list_my_orders 结果里的原值，一个字都不能差'},
+                               },
+                               'required': ['order_id']},
+            },
+        },
     ]
 
     def post(self,request):
@@ -307,6 +323,7 @@ class AiSearchView(APIView):
             'update_quantity': partial(self._update_quantity, request.user.id),
             'list_my_orders': partial(self._list_my_orders, request.user.id),
             'order_detail':partial(self._order_detail,request.user.id),
+            'cancel_order': partial(self._cancel_order, request.user.id),
         }
 
         products = []       # 最后要交给前端的那份
@@ -488,15 +505,15 @@ class AiSearchView(APIView):
         cats = list(Category.objects.values_list('name',flat=True))
         return (
             f'你是零食商城的导购助手。本店商品分类只有这些：{cats}\n'
-            '你有八个工具：search_product（按关键词/分类/价格查商品）、'
+            '你有九个工具：search_product（按关键词/分类/价格查商品）、'
             'list_categories（查有哪些分类、各多少个）、'
             'list_cart（查当前用户购物车里有什么）、'
-            'add_to_cart（把商品加入当前用户的购物车）。'
-            'remove_from_cart（把商品从购物车移除）。'
-            'update_quantity（修改商品的数量）。'
+            'add_to_cart（把商品加入当前用户的购物车）、'
+            'remove_from_cart（把商品从购物车移除）、'
             'update_quantity（修改商品的数量）、'
             'list_my_orders（查当前用户的订单列表）、'
-            'order_detail（查某个订单的详情）。\n'
+            'order_detail（查某个订单的详情）、'
+             'cancel_order（取消一个还没发货的订单）。\n'
             '\n'
             '【怎么回答问题】\n'
             '前端会把商品渲染成卡片，名字和价格都在卡片上。\n'
@@ -521,6 +538,8 @@ class AiSearchView(APIView):
             '先 list_my_orders 拿订单号，再 order_detail\n'
             '- 【不许编订单号】order_id 只能从 list_my_orders 的结果里原样抄，'
             '抄错一个字就查不到\n'
+             '- 用户说"取消订单/不要这单了/把这单退掉" → cancel_order；'
+            '如果用户没给订单号，先 list_my_orders 拿号（不许自己编）\n'
             '\n'
             '【search_product 填什么参数】\n'
             '- 用户说的词完全等于上面某个分类名 → 填 category，keyword 留空\n'
@@ -736,7 +755,24 @@ class AiSearchView(APIView):
                 'items':items,          # ⚠️ 不叫 products（会被当成购物车卡片）
                 '_note':'以上仅为订单查询结果。你【没有】修改/取消任何订单。',}
 
+    def _cancel_order(self,user,order_id):
+        '''工具本体⑨：取消订单（写操作 → 会被拦下，等用户点确认才真执行）
+        安全：跟 _order_detail 一样 user_id + order_id 双条件；不是自己的单统一"没找到"。
+        状态：只有还没发货的（待收货/待支付）能取消；已支付/已完成不能；已取消=幂等提示。'''
+        o = Order.objects.filter(user_id=user,order_id=order_id).first()
+        if not o:
+            return {'ok': False, 'msg': '没找到这个订单，订单号可能不对，或者不属于你。'}
 
+        if o.status == '已取消':
+            return {'ok': True, 'reply': f'订单 {o.order_id} 已经取消过了，不用再取消。'}
+
+        if o.status not in ('待收货', '待支付'):
+            return {'ok': False, 'msg': f'这单现在是「{o.status}」，不能取消（只有还没发货的订单能取消）。'}
+
+        o.status = '已取消'
+        o.save(update_fields=['status'])
+        return {'ok': True, 'order_id': o.order_id, 'status': o.status,
+                'reply': f'好的，订单 {o.order_id} 已取消。'}
 
 
     def _list_cart(self,user):
@@ -953,6 +989,7 @@ class AiSearchStreamView(APIView):
     _list_my_orders = AiSearchView._list_my_orders
     _order_detail = AiSearchView._order_detail
     _check_quota = AiSearchView._check_quota
+    _cancel_order = AiSearchView._cancel_order
 
     @staticmethod
     def _sse(event,data):
@@ -1041,6 +1078,7 @@ class AiSearchStreamView(APIView):
                         'add_to_cart':     self._add_to_cart,
                         'remove_from_cart':self._remove_from_cart,
                         'update_quantity': self._update_quantity,
+                        'cancel_order': self._cancel_order,
                     }.get(p['name'])
                     cache.delete(pending_key)          # 不管成没成，单子都要作废
                     if not writer:
@@ -1087,6 +1125,7 @@ class AiSearchStreamView(APIView):
                 'update_quantity': partial(self._update_quantity, user_id),
                 'list_my_orders': partial(self._list_my_orders, user_id),
                 'order_detail': partial(self._order_detail, user_id),
+                'cancel_order': partial(self._cancel_order, user_id),
             }
 
             products = []  # 最后要交给前端的那份
@@ -1149,17 +1188,38 @@ class AiSearchStreamView(APIView):
                         ensure_ascii=False))
                     sent = True
 
+                # 黄框返回 代码
+                # 谁做了“取消还是加”的决定？→ 前面
+                #   · 模型调了 cancel_order  → 被 WRITE_TOOLS 拦下 → 存单（name=cancel_order）
+                #   · 或兜底代码建单（add/remove）
+                #         ↓
+                # 你看到的那段 if（在 _gen 里）
+                #   · 读单子的 name
+                #   · 按上表拼出 hint
+                #   · yield _sse('pending', {action, args, hint})
+                #         ↓
+                # 前端（ai.js → index.vue）
+                #   · onPending(o) → m.pending = o
+                #   · 黄框显示 o.hint，挂两个按钮
+                #   · 按钮本身不碰数据库，只发一句“确认”/“算了”
+                #         ↓
+                # 你点“确认” → 下一轮请求进 _gen 第①步
+                #   · 读 Redis 单子 → 查 writer 表 → 调对应函数（比如 _cancel_order）
+                #   · 这时才改数据库 → 回一句“好的，订单 … 已取消。”
                 p = cache.get(pending_key)
                 if p:
-                    ACT = {'add_to_cart': '加', 'remove_from_cart': '删', 'update_quantity': '改'}
-                    act = ACT.get(p['name'], '处理')
-                    yield self._sse('pending',json.dumps({
-                        'action':p['name'],
-                        'args':p['args'],
-                        'hint':f'要帮你{act}「{p["args"].get("name", "")}」吗？',
-                    },ensure_ascii=False))
-                    self._save_history(cache_key,msgs[1:])
-                    return      # ← done 由 finally 发，这里不重复发
+                    if p['name'] == 'cancel_order':
+                        hint = f'要帮你取消订单 {p["args"].get("order_id", "")} 吗？'
+                    else:
+                        ACT = {'add_to_cart': '加', 'remove_from_cart': '删', 'update_quantity': '改'}
+                        hint = f'要帮你{ACT.get(p["name"], "处理")}「{p["args"].get("name", "")}」吗？'
+                    yield self._sse('pending', json.dumps({
+                        'action': p['name'],
+                        'args': p['args'],
+                        'hint': hint,
+                    }, ensure_ascii=False))
+                    self._save_history(cache_key, msgs[1:])
+                    return  # ← done 由 finally 发，这里不重复发
 
             # ==========================================================
             # 【兜底】这一轮一次工具都没调 ⇒ 不许它开口
